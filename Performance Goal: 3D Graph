@@ -1,0 +1,320 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.integrate import solve_ivp
+
+# ==========================================================
+# 1. QUADROTOR MODEL PARAMETERS
+# ==========================================================
+
+m = 0.611
+g = 9.81
+L = 0.1125
+a = L / np.sqrt(2)
+
+Ix = 1.140e-3
+Iy = 1.373e-3
+Iz = 2.421e-3
+
+Jr = 7.628e-6
+kf = 1.30e-6
+kq = 1.28e-8
+tau_max = 0.193
+
+I = np.array([Ix, Iy, Iz])
+
+A = np.array([
+    [1,  1,  1,  1],
+    [-a, a,  a, -a],
+    [-a, -a, a,  a],
+    [1, -1,  1, -1]
+])
+
+Ainv = np.linalg.inv(A)
+spin = A[3]
+
+# ==========================================================
+# 2. MINIMUM-JERK REFERENCE TRAJECTORY
+# ==========================================================
+
+def segment(t, t0, t1):
+    D = t1 - t0
+    u = np.clip((t - t0) / D, 0, 1)
+
+    s = 10*u**3 - 15*u**4 + 6*u**5
+    ds = (30*u**2 - 60*u**3 + 30*u**4) / D
+    dds = (60*u - 180*u**2 + 120*u**3) / D**2
+
+    return s, ds, dds
+
+
+def reference(t):
+
+    # Vertical takeoff: 0-4 s
+    up, upd, updd = segment(t, 0, 4)
+
+    # First 5 m translation: 4-9 s
+    x, xd, xdd = segment(t, 4, 9)
+
+    # Left yaw: 9-12 s
+    yaw, yawd, yawdd = segment(t, 9, 12)
+
+    # Second 5 m translation: 12-17 s
+    y, yd, ydd = segment(t, 12, 17)
+
+    # Hover: 17-18 s
+    # Vertical landing: 18-22 s
+    down, downd, downdd = segment(t, 18, 22)
+
+    position = np.array([5*x, 5*y, up-down])
+    velocity = np.array([5*xd, 5*yd, upd-downd])
+    acceleration = np.array([5*xdd, 5*ydd, updd-downdd])
+
+    return (
+        position,
+        velocity,
+        acceleration,
+        np.pi/2*yaw,
+        np.pi/2*yawd,
+        np.pi/2*yawdd
+    )
+
+# ==========================================================
+# 3. PD FLIGHT CONTROLLER
+# ==========================================================
+
+def controller(t, X):
+
+    phi, theta, psi = X[3:6]
+    body_rates = X[9:12]
+    omega = X[12:16]
+
+    pos_ref, vel_ref, acc_ref, yaw_ref, yaw_rate, yaw_acc = (
+        reference(t)
+    )
+
+    # Position controller gains
+    Kp_pos = np.array([5, 5, 10])
+    Kd_pos = np.array([4, 4, 6])
+
+    acc_cmd = (
+        acc_ref
+        + Kp_pos*(pos_ref - X[0:3])
+        + Kd_pos*(vel_ref - X[6:9])
+    )
+
+    F = m*(acc_cmd + np.array([0, 0, g]))
+    T_cmd = np.linalg.norm(F)
+
+    phi_cmd = np.arcsin(np.clip(
+        (F[0]*np.sin(psi) - F[1]*np.cos(psi))/T_cmd,
+        -1, 1
+    ))
+
+    theta_cmd = np.arctan2(
+        F[0]*np.cos(psi) + F[1]*np.sin(psi),
+        F[2]
+    )
+
+    # Attitude controller
+    attitude_error = np.array([
+        phi_cmd - phi,
+        theta_cmd - theta,
+        yaw_ref - psi
+    ])
+
+    attitude_error[2] = (
+        (attitude_error[2] + np.pi) % (2*np.pi) - np.pi
+    )
+
+    desired_rates = np.array([
+        -np.sin(theta)*yaw_rate,
+        np.sin(phi)*np.cos(theta)*yaw_rate,
+        np.cos(phi)*np.cos(theta)*yaw_rate
+    ])
+
+    Kp_att = np.array([100, 100, 36])
+    Kd_att = np.array([20, 20, 12])
+
+    angular_acc = (
+        Kp_att*attitude_error
+        + Kd_att*(desired_rates - body_rates)
+        + np.array([0, 0, yaw_acc])
+    )
+
+    M_cmd = (
+        I*angular_acc
+        + np.cross(body_rates, I*body_rates)
+    )
+
+    # Allocate thrust and roll/pitch moments
+    T_des = Ainv @ np.array([
+        T_cmd, M_cmd[0], M_cmd[1], 0
+    ])
+
+    omega_des = np.sqrt(np.maximum(T_des, 0)/kf)
+
+    # Rotor speed feedback
+    tau = kq*omega**2 + 0.001*(omega_des - omega)
+
+    # Motor reaction torque for yaw control
+    tau += spin*(M_cmd[2] - spin @ tau)/4
+
+    # Motor torque saturation
+    return np.clip(tau, 0, tau_max)
+
+# ==========================================================
+# 4. COMPLETE 16-STATE EQUATIONS OF MOTION
+# ==========================================================
+
+def equations_of_motion(t, X):
+
+    x, y, z, phi, theta, psi = X[:6]
+    vx, vy, vz, p, q, r = X[6:12]
+    omega = X[12:16]
+
+    tau = controller(t, X)
+
+    # Rotor thrust
+    Ti = kf*omega**2
+    T = np.sum(Ti)
+
+    # Body moments
+    Mx = a*((Ti[1] + Ti[2]) - (Ti[0] + Ti[3]))
+    My = a*((Ti[2] + Ti[3]) - (Ti[0] + Ti[1]))
+    Mz = tau[0] + tau[2] - tau[1] - tau[3]
+
+    # Trigonometric terms
+    cf, sf = np.cos(phi), np.sin(phi)
+    ct, st = np.cos(theta), np.sin(theta)
+    cp, sp = np.cos(psi), np.sin(psi)
+
+    # Euler angle kinematics
+    phi_dot = p + (q*sf + r*cf)*np.tan(theta)
+    theta_dot = q*cf - r*sf
+    psi_dot = (q*sf + r*cf)/ct
+
+    # Translational accelerations
+    ax = T/m*(cp*st*cf + sp*sf)
+    ay = T/m*(sp*st*cf - cp*sf)
+    az = T/m*ct*cf - g
+
+    # Body angular accelerations
+    p_dot = (Mx + (Iy-Iz)*q*r)/Ix
+    q_dot = (My + (Iz-Ix)*p*r)/Iy
+    r_dot = (Mz + (Ix-Iy)*p*q)/Iz
+
+    # Rotor angular accelerations
+    omega_dot = (tau - kq*omega**2)/Jr
+
+    return np.r_[
+        vx, vy, vz,
+        phi_dot, theta_dot, psi_dot,
+        ax, ay, az,
+        p_dot, q_dot, r_dot,
+        omega_dot
+    ]
+
+# ==========================================================
+# 5. NUMERICAL INTEGRATION
+# ==========================================================
+
+omega_hover = np.sqrt(m*g/(4*kf))
+
+# Initially stationary with rotors at hover speed
+X0 = np.zeros(16)
+X0[12:16] = omega_hover
+
+t = np.linspace(0, 26, 2601)
+
+solution = solve_ivp(
+    equations_of_motion,
+    (0, 26),
+    X0,
+    t_eval=t,
+    method="RK45",
+    rtol=1e-7,
+    atol=1e-9,
+    max_step=0.02
+)
+
+if not solution.success:
+    raise RuntimeError(solution.message)
+
+X = solution.y.T
+
+x = X[:, 0]
+y = X[:, 1]
+z = X[:, 2]
+
+# ==========================================================
+# 6. GENERATE 3D TRAJECTORY GRAPH
+# ==========================================================
+
+plt.rcParams.update({
+    "font.family": "serif",
+    "font.size": 12,
+    "axes.titlesize": 14,
+    "axes.titleweight": "bold"
+})
+
+fig = plt.figure(figsize=(8, 6))
+ax = fig.add_subplot(111, projection="3d")
+
+ax.plot(
+    x, y, z,
+    linewidth=2.5,
+    label="Simulated trajectory"
+)
+
+ax.scatter(
+    x[0], y[0], z[0],
+    s=45, marker="o",
+    label="Takeoff"
+)
+
+ax.scatter(
+    x[-1], y[-1], z[-1],
+    s=45, marker="s",
+    label="Final position"
+)
+
+ax.set_title("3D Trajectory During Maneuver", pad=15)
+
+ax.set_xlabel(r"$x$ (m)", labelpad=10)
+ax.set_ylabel(r"$y$ (m)", labelpad=10)
+ax.set_zlabel(r"$z$ (m)", labelpad=8)
+
+ax.set_xlim(-0.2, 5.2)
+ax.set_ylim(-0.2, 5.2)
+ax.set_zlim(0, 1.2)
+
+ax.set_xticks(np.arange(0, 6, 1))
+ax.set_yticks(np.arange(0, 6, 1))
+ax.set_zticks(np.arange(0, 1.21, 0.2))
+
+ax.set_box_aspect([5.4, 5.4, 2.5])
+ax.view_init(elev=25, azim=-55)
+
+ax.grid(True)
+ax.legend(loc="upper left")
+
+plt.tight_layout()
+
+plt.savefig(
+    "PG3_3D_Trajectory.png",
+    dpi=600,
+    bbox_inches="tight"
+)
+
+plt.show()
+
+# ==========================================================
+# 7. NUMERICAL VERIFICATION
+# ==========================================================
+
+print("Initial position:", X[0, :3])
+print("Final position:", np.round(X[-1, :3], 6))
+print("Maximum altitude:", round(np.max(z), 6), "m")
+print("Simulation duration:", t[-1], "s")
+print("Peak descent speed:",
+      round(-100*np.min(X[:, 8]), 3), "cm/s")
